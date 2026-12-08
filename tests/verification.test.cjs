@@ -4,20 +4,21 @@ const vm = require('node:vm');
 const test = require('node:test');
 const hasVerifiedEmail = require('../web-assets/js/email-verification');
 
-function accounts(claims, search = '', cookieToken) {
+function accounts(claims, search = '', cookieToken, hostname = 'accounts-auth0.topcoder-dev.com') {
   const writes = [], redirects = [], messages = [];
-  const location = { search, protocol: 'https:', host: 'accounts-auth0.topcoder-dev.com', hostname: 'accounts-auth0.topcoder-dev.com', assign: value => redirects.push(value), replace: value => redirects.push(value) };
+  const location = { search, protocol: 'https:', host: hostname, hostname, assign: value => redirects.push(value), replace: value => redirects.push(value) };
   let cookie = cookieToken ? `tcjwt=${cookieToken}` : '';
-  const document = { createElement: () => ({}), getElementsByTagName: () => ({ item: () => ({ appendChild() {} }) }) };
-  Object.defineProperty(document, 'cookie', { get: () => cookie, set(value) { writes.push(value); if (value.startsWith('tcjwt=;')) cookie = ''; } });
+  const elements = { 'page-title-heading': {}, loading_message_p: { appendChild(link) { this.link = link; } } };
+  const document = { getElementById: id => elements[id], createElement: () => ({}), getElementsByTagName: () => ({ item: () => ({ appendChild() {} }) }) };
+  Object.defineProperty(document, 'cookie', { get: () => cookie, set(value) { writes.push(value); if (value.startsWith('tcjwt=')) cookie = value.split(';')[0]; } });
   const context = vm.createContext({ window: { location }, location, document, hasVerifiedEmail, console, URL, clearInterval() {}, setInterval() {}, atob: value => Buffer.from(value, 'base64').toString('binary') });
   const source = fs.readFileSync(require.resolve('../web-assets/js/setupAuth0WithRedirect.js'), 'utf8')
     .replace('    init();', '    return { storeToken, receiveMessage, isLoggedIn, _init, setAuth(value) { auth0 = value; } };');
   vm.runInContext(source + '\nthis.api = authSetup();', context);
-  const token = `header.${Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 300, ...claims })).toString('base64url')}.signature`;
+  const token = `header.${Buffer.from(JSON.stringify({ iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300, ...claims })).toString('base64url')}.signature`;
   const auth = { getIdTokenClaims: async () => ({ ...claims, __raw: token }), getTokenSilently: async () => token };
   context.api.setAuth(auth);
-  return { ...context.api, auth, token, writes, redirects, messages, refresh() { context.api.receiveMessage({ data: { type: 'REFRESH_TOKEN' }, origin: 'https://www.topcoder-dev.com', source: { postMessage: message => messages.push(message.type) } }); } };
+  return { ...context.api, auth, token, elements, writes, redirects, messages, refresh() { context.api.receiveMessage({ data: { type: 'REFRESH_TOKEN' }, origin: 'https://www.topcoder-dev.com', source: { postMessage: message => messages.push(message.type) } }); } };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -78,4 +79,84 @@ test('connector rejects cached and refreshed tokens without verification', async
     payload.emailVerified = true;
     assert.equal(await context.getFreshToken(), 'token');
   }
+});
+
+const issued = Math.floor(Date.now() / 1000) - 120;
+const member = { active: true, email_verified: true, iat: issued };
+const fresh = { ...member, exp: issued + 86400 };
+const legacy = { ...member, exp: issued + 172800 };
+const destination = 'https://engagements.topcoder-dev.com/work/23?a=1&b=a%26b#review';
+const entry = '?recoverSession=1&retUrl=' + encodeURIComponent(destination);
+
+test('recovery replaces the old cookies silently at the 24-hour boundary and restores the exact URL', async () => {
+  const page = accounts(fresh, entry, accounts(legacy).token);
+  page.auth.getTokenSilently = async options => assert.equal(options.ignoreCache, true);
+  await page._init(page.auth);
+  assert.equal(page.writes.filter(value => value.includes('1970')).length, 2);
+  assert.ok(page.writes.some(value => value.startsWith('tcjwt=' + page.token)));
+  assert.deepEqual(page.redirects, [destination]);
+});
+
+test('a stale silent result prompts once and a second stale result stops at Accounts', async () => {
+  const page = accounts(legacy, entry + '&utm_source=wipro', accounts(legacy).token);
+  const prompts = [];
+  page.auth.loginWithRedirect = async options => prompts.push(options);
+  await page._init(page.auth);
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].prompt, 'login');
+  assert.equal(prompts[0].utm_source, 'wipro');
+  const callback = new URL(prompts[0].redirect_uri);
+  assert.equal(callback.searchParams.get('appUrl'), destination);
+  for (const [claims, accepted] of [[legacy, false], [fresh, true]]) {
+    const returned = accounts(claims, callback.search + '&code=code&state=state');
+    returned.auth.handleRedirectCallback = async () => ({});
+    returned.auth.loginWithRedirect = async options => prompts.push(options);
+    await returned._init(returned.auth);
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(returned.redirects, accepted ? [destination] : []);
+    if (!accepted) {
+      assert.match(returned.elements['page-title-heading'].textContent, /could not be completed/);
+      assert.equal(returned.writes.length, 0);
+      const retry = new URL(returned.elements.loading_message_p.link.href);
+      assert.equal(retry.searchParams.get('retUrl'), destination);
+      assert.equal(retry.searchParams.get('recoverSession'), '1');
+    }
+  }
+});
+
+test('silent login failure prompts, and an activation error takes precedence', async () => {
+  const page = accounts(fresh, entry);
+  let prompts = 0;
+  page.auth.loginWithRedirect = async () => { prompts++; };
+  page.auth.getTokenSilently = async () => { throw new Error('login_required'); };
+  await page._init(page.auth);
+  assert.equal(prompts, 1);
+  page.auth.getTokenSilently = async () => { throw new Error('EMAIL_VERIFICATION_REQUIRED'); };
+  await page._init(page.auth);
+  assert.equal(prompts, 1);
+  assert.ok(page.redirects[0].endsWith('/activation_required.html'));
+});
+
+test('a callback error stops and an untrusted return URL cannot start recovery', async () => {
+  const page = accounts(fresh, '?recoverSession=1&appUrl=' + encodeURIComponent(destination) + '&error=access_denied&state=s');
+  page.auth.handleRedirectCallback = async () => { throw new Error('cancelled'); };
+  await page._init(page.auth);
+  assert.match(page.elements['page-title-heading'].textContent, /could not be completed/);
+  const other = accounts(fresh, '?recoverSession=1&retUrl=https%3A%2F%2Fexample.org');
+  await other._init(other.auth);
+  assert.match(other.elements['page-title-heading'].textContent, /could not be completed/);
+  assert.deepEqual(other.redirects, []);
+});
+
+test('dev iframe renews an overlong cookie and refuses an incompatible replacement', async () => {
+  const old = accounts(legacy).token;
+  for (const [claims, expected] of [[fresh, 'SUCCESS'], [legacy, 'FAILURE']]) {
+    const page = accounts(claims, '', old);
+    assert.equal(page.isLoggedIn(), false);
+    page.auth.getTokenSilently = async options => assert.equal(options.ignoreCache, true);
+    page.refresh();
+    await flush();
+    assert.deepEqual(page.messages, [expected]);
+  }
+  assert.equal(accounts(legacy, '', old, 'accounts-auth0.topcoder.com').isLoggedIn(), true);
 });
