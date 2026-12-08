@@ -43,7 +43,9 @@ const authSetup = function () {
     const IframeLogoutRequestType = "LOGOUT_REQUEST";
     const enterpriseCustomers = ['zurich', 'cs'];
     const mode = qs['mode'] || 'signIn';
-    let returnAppUrl = handleSpecificReturnUrl(qs['retUrl'], 'retUrl');
+    const devSession = window.location.hostname === 'accounts-auth0.topcoder-dev.com';
+    const recovery = devSession && qs['recoverSession'] === '1';
+    let returnAppUrl = recovery ? qs['retUrl'] : handleSpecificReturnUrl(qs['retUrl'], 'retUrl');
     let appUrl = qs['appUrl'] || false;
     const discord_pattern = '{{DISCORD_URL_PATTERN}}';
 
@@ -51,7 +53,7 @@ const authSetup = function () {
         (utmSource != 'undefined') &&
         (enterpriseCustomers.indexOf(utmSource) > -1)) {
         domain = "{{AUTH0DOMAIN}}";
-        returnAppUrl += '&utm_source=' + utmSource;
+        if (!recovery) returnAppUrl += '&utm_source=' + utmSource;
     }
 
 
@@ -92,9 +94,14 @@ const authSetup = function () {
 
     const urlValidator = function (url) {
         try {
-            const decodedUrl = decodeURIComponent(url);
-            const parsedUrl = new URL(decodedUrl);
+            // Recovery destinations have already been decoded once by the query parser.
+            const parsedUrl = new URL(recovery ? url : decodeURIComponent(url));
             const hostname = parsedUrl.hostname.toLowerCase();
+
+            if (recovery) {
+                return parsedUrl.protocol === 'https:' && !parsedUrl.username && !parsedUrl.password && !parsedUrl.port
+                    && (hostname === 'topcoder-dev.com' || hostname.endsWith('.topcoder-dev.com'));
+            }
 
             const isTrustedUrl = trustedDomains.some(domain =>
               hostname === domain || hostname.endsWith('.' + domain)
@@ -110,9 +117,10 @@ const authSetup = function () {
 
     const init = function () {
         if ((!!returnAppUrl && !urlValidator(returnAppUrl)) || (!!appUrl && !urlValidator(appUrl))) {
+            if (recovery) showRecoveryError();
             return;
         }
-        correctOldUrl();
+        if (!recovery) correctOldUrl();
         changeWindowMessage();
         createAuth0Client({
             domain: domain,
@@ -122,10 +130,14 @@ const authSetup = function () {
                 : 'memory',
             useRefreshTokens: useRefreshTokens
         }).then(_init).catch(function (e) {
+            if (recovery) {
+                showRecoveryError();
+                return;
+            }
             logError("Error occurred in initializing auth0 object", getAuthErrorContext({ errorObject: e }));
             window.location.reload();
         });
-        window.addEventListener("message", receiveMessage, false);
+        if (!recovery) window.addEventListener("message", receiveMessage, false);
 
         // Capture runtime failures that can appear as generic "unrecoverable_error" in UI.
         window.addEventListener("error", function (event) {
@@ -150,6 +162,64 @@ const authSetup = function () {
         catch (error) { return false; }
     }
 
+    // Dev APIs limit the original issued lifetime, even near the end of an old session.
+    function hasCompatibleLifetime(token) {
+        if (!devSession) return true;
+        try {
+            const { iat, exp } = decodeToken(token);
+            return Number.isFinite(iat) && Number.isFinite(exp) && exp > iat && exp - iat <= 86400;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function showRecoveryError() {
+        document.getElementById('page-title-heading').textContent = 'Sign-in could not be completed';
+        const message = document.getElementById('loading_message_p');
+        message.textContent = 'If this continues, contact Topcoder Support. ';
+        const destination = appUrl || returnAppUrl;
+        if (recovery && urlValidator(destination)) {
+            const link = document.createElement('a');
+            link.textContent = 'Try signing in again';
+            link.href = host + '?recoverSession=1&retUrl=' + encodeURIComponent(destination);
+            if (utmSource) link.href += '&utm_source=' + encodeURIComponent(utmSource);
+            message.appendChild(link);
+        }
+    }
+
+    async function recoverSession() {
+        const callback = !!appUrl;
+        try {
+            if (callback) {
+                await auth0.handleRedirectCallback();
+            } else {
+                const previous = getCookie(tcJWTCookie);
+                if (previous && !hasCompatibleLifetime(previous)) {
+                    clearCookie(tcJWTCookie);
+                    clearCookie(tcSSOCookie);
+                }
+                await auth0.getTokenSilently({ ignoreCache: true, timeoutInSeconds: 15 });
+            }
+            const claims = await auth0.getIdTokenClaims();
+            if (!claims || !hasCompatibleLifetime(claims.__raw) || isTokenExpired(claims.__raw)) {
+                throw new Error('Session lifetime is incompatible');
+            }
+            await storeToken(claims);
+        } catch (error) {
+            if (requiresActivation(error)) {
+                showActivationRequired();
+            } else if (callback) {
+                showRecoveryError();
+            } else {
+                const options = loginOptions();
+                options.redirect_uri = host + '?appUrl=' + encodeURIComponent(returnAppUrl) + '&recoverSession=1';
+                if (utmSource) options.redirect_uri += '&utm_source=' + encodeURIComponent(utmSource);
+                options.prompt = 'login';
+                await auth0.loginWithRedirect(options).catch(showRecoveryError);
+            }
+        }
+    }
+
     function requiresActivation(error) {
         const message = error && (error.error_description || error.message || error.code);
         return typeof message === 'string' && (message.includes('EMAIL_VERIFICATION_REQUIRED') ||
@@ -167,6 +237,13 @@ const authSetup = function () {
         if (requiresActivation(qs)) {
             showActivationRequired();
             return;
+        }
+        if (recovery) {
+            if (!urlValidator(appUrl || returnAppUrl)) {
+                showRecoveryError();
+                return;
+            }
+            return recoverSession();
         }
         if (qs['code'] && qs['state']) {
             auth0.handleRedirectCallback().then(function (data) {
@@ -278,18 +355,21 @@ const authSetup = function () {
         });
     };
 
+    function loginOptions() {
+        return {
+            redirect_uri: host + '?appUrl=' + returnAppUrl,
+            reg_source: regSource,
+            utm_source: utmSource,
+            utm_campaign: utmCampaign,
+            utm_medium: utmMedium,
+            returnUrl: returnAppUrl,
+            mode: mode
+        };
+    }
+
     const login = function () {
         logger('returnUrl', returnAppUrl);
-        auth0
-            .loginWithRedirect({
-                redirect_uri: host + '?appUrl=' + returnAppUrl,
-                reg_source: regSource,
-                utm_source: utmSource,
-                utm_campaign: utmCampaign,
-                utm_medium: utmMedium,
-                returnUrl: returnAppUrl,
-                mode: mode
-            })
+        auth0.loginWithRedirect(loginOptions())
             .then(function () {
                 auth0.isAuthenticated().then(function (isAuthenticated) {
                     isAuthenticated = isAuthenticated;
@@ -324,7 +404,7 @@ const authSetup = function () {
 
     const isLoggedIn = function () {
         var token = getCookie(tcJWTCookie);
-        try { return !!token && isVerifiedToken(token) && !isTokenExpired(token); }
+        try { return !!token && isVerifiedToken(token) && hasCompatibleLifetime(token) && !isTokenExpired(token); }
         catch (error) { return false; }
     };
 
@@ -359,11 +439,12 @@ const authSetup = function () {
         callRefreshTokenFun = setInterval(refreshToken, refreshTokenInterval);
     }
 
-    const storeToken = function () {
-        auth0.getIdTokenClaims().then(function (claims) {
+    const storeToken = function (renewedClaims) {
+        const claimsPromise = renewedClaims ? Promise.resolve(renewedClaims) : auth0.getIdTokenClaims();
+        return claimsPromise.then(function (claims) {
             idToken = claims.__raw;
 
-            logger('Claims', JSON.stringify(claims));
+            if (!recovery) logger('Claims', JSON.stringify(claims));
             
             let showOnboardingWizard = false;
             Object.keys(claims).forEach(key => {
@@ -386,6 +467,10 @@ const authSetup = function () {
                 return false;
             });            
             if (userActive === true && hasVerifiedEmail(claims)) {
+                if (devSession && (!hasCompatibleLifetime(idToken) || isTokenExpired(idToken))) {
+                    showRecoveryError();
+                    return;
+                }
                 let tcsso = '';
                 Object.keys(claims).findIndex(function (key) {
                     if (key.includes(tcSSOCookie)) {
@@ -400,9 +485,14 @@ const authSetup = function () {
                     setDomainCookie(tcJWTCookie, idToken, expiryDate);
                     setDomainCookie(tcSSOCookie, tcsso, expiryDate);
                 } catch (e) {
+                    if (recovery) throw e;
                     logger('Error occured in fecthing token expiry time', e.message);
                 }
 
+                if (recovery && getCookie(tcJWTCookie) !== idToken) {
+                    showRecoveryError();
+                    return;
+                }
                 if (showOnboardingWizard) {
                     logger('Take user to onboarding wizard', showOnboardingWizard);
                     if (showOnboardingWizard === 'useRetUrl') {
@@ -415,13 +505,15 @@ const authSetup = function () {
                     if (!appUrl && returnAppUrl) {
                         appUrl = returnAppUrl
                     }
-                    redirectToApp();
+                    if (recovery) window.location.replace(appUrl);
+                    else redirectToApp();
                 }
             } else {
                 logger("User active ? ", userActive);
                 showActivationRequired();
             }
         }).catch(function (e) {
+            if (recovery) throw e;
             logger("Error in fetching token from auth0: ", e);
         });
     };
@@ -586,6 +678,10 @@ const authSetup = function () {
                             }
                             return false;
                         });
+                        if (devSession && (!hasCompatibleLifetime(idToken) || isTokenExpired(idToken))) {
+                            informIt(failed);
+                            return;
+                        }
                         if (userActive === true && hasVerifiedEmail(claims)) {
                             let tcsso = '';
                             Object.keys(claims).findIndex(function (key) {
@@ -617,7 +713,7 @@ const authSetup = function () {
                 };
 
                 const getToken = function (aObj) {
-                    aObj.getTokenSilently({ timeoutInSeconds: 60 }).then(function (token) {
+                    aObj.getTokenSilently({ timeoutInSeconds: 60, ignoreCache: devSession }).then(function (token) {
                         storeRefreshedToken(aObj);
                     }).catch(function (err) {
                         logger("receiveMessage: Error in refreshing token through iframe:", err)
@@ -630,7 +726,7 @@ const authSetup = function () {
                 if (token && !isVerifiedToken(token)) {
                     clearAllCookies();
                     informIt(failed);
-                } else if (token && !isTokenExpired(token)) {
+                } else if (token && hasCompatibleLifetime(token) && !isTokenExpired(token)) {
                     informIt(success);
                 } else if (!token) {
                     const auth0Session = getCookie('auth0.is.authenticated');
