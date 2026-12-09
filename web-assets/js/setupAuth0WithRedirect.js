@@ -138,6 +138,15 @@ const authSetup = function () {
             client_id: clientId,
             cacheLocation: 'memory',
             useRefreshTokens: true
+        }).then(async function (client) {
+            // A restarted tab can still have a valid member JWT after the SDK hint
+            // has expired. Acquire its in-memory grant while SSO is available.
+            if (window.parent !== window && !shouldLogout && !getCookie(logoutMarker) && isLoggedIn()
+                && !await client.isAuthenticated()) {
+                try { await client.getTokenSilently({ timeoutInSeconds: 15 }); }
+                catch (_) { /* Keep the valid cookies and retry on their renewal schedule. */ }
+            }
+            return client;
         });
         clientReady.then(_init).catch(function (e) {
             if (recovery) {
