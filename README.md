@@ -41,6 +41,10 @@ as both `util.js` and `country.js`; the hosted login HTML needs no change.
 QA should check successful signup through OTP activation with a slow connection,
 duplicate-account errors, and returning to the form with the browser Back button.
 
+## Accounts Content Security Policy
+
+The hosted Auth0 SPA SDK creates a blob worker for the in-memory refresh grant. Dev Accounts serves `worker-src 'self' blob:` from the CloudFront response headers policy `Response_Header_for_accounts-auth0`. Keep this directive on the Accounts document when updating that policy. If the browser blocks the worker, both the interactive code exchange and later renewal can fail.
+
 ## CircleCI OIDC deployments
 
 The pipeline reads the pinned public browser configuration with a read-only OIDC

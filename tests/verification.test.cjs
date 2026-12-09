@@ -5,20 +5,20 @@ const test = require('node:test');
 const hasVerifiedEmail = require('../web-assets/js/email-verification');
 
 function accounts(claims, search = '', cookieToken, hostname = 'accounts-auth0.topcoder-dev.com') {
-  const writes = [], redirects = [], messages = [];
+  const writes = [], redirects = [], messages = [], errors = [];
   const location = { search, protocol: 'https:', host: hostname, hostname, assign: value => redirects.push(value), replace: value => redirects.push(value) };
   const jar = new Map(cookieToken ? [['tcjwt', cookieToken]] : []);
   const elements = { 'page-title-heading': {}, loading_message_p: { appendChild(link) { this.link = link; } } };
   const document = { getElementById: id => elements[id], createElement: () => ({}), getElementsByTagName: () => ({ item: () => ({ appendChild() {} }) }) };
   Object.defineProperty(document, 'cookie', { get: () => [...jar].map(pair => pair.join('=')).join('; '), set(value) { writes.push(value); const [name, data] = value.split(';')[0].split('='); jar.set(name, data); } });
-  const context = vm.createContext({ window: { location, parent: { postMessage: message => messages.push(message.type) } }, location, document, hasVerifiedEmail, console, URL, clearInterval() {}, setInterval() {}, atob: value => Buffer.from(value, 'base64').toString('binary') });
+  const context = vm.createContext({ window: { location, parent: { postMessage: message => messages.push(message.type) } }, location, document, hasVerifiedEmail, console: { log() {}, error: (...args) => errors.push(args) }, URL, clearInterval() {}, setInterval() {}, atob: value => Buffer.from(value, 'base64').toString('binary') });
   const source = fs.readFileSync(require.resolve('../web-assets/js/setupAuth0WithRedirect.js'), 'utf8')
     .replace('    init();', '    return { storeToken, receiveMessage, isLoggedIn, _init, setAuth(value) { auth0 = value; } };');
   vm.runInContext(source + '\nthis.api = authSetup();', context);
   const token = `header.${Buffer.from(JSON.stringify({ iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300, ...claims })).toString('base64url')}.signature`;
   const auth = { getIdTokenClaims: async () => ({ ...claims, __raw: token }), getTokenSilently: async () => token };
   context.api.setAuth(auth);
-  return { ...context.api, auth, token, elements, writes, redirects, messages, refresh() { context.api.receiveMessage({ data: { type: 'REFRESH_TOKEN' }, origin: 'https://www.topcoder-dev.com', source: context.window.parent }); } };
+  return { ...context.api, auth, token, elements, writes, redirects, messages, errors, refresh() { context.api.receiveMessage({ data: { type: 'REFRESH_TOKEN' }, origin: 'https://www.topcoder-dev.com', source: context.window.parent }); } };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -180,4 +180,19 @@ test('a rejected grant leaves cookies untouched and reports failure', async () =
   await flush();
   assert.deepEqual(page.messages, ['FAILURE']);
   assert.deepEqual(page.writes, []);
+});
+
+test('failed interactive callback reports a safe reason and offers a fresh login', async () => {
+  const page = accounts(fresh, '?appUrl=' + encodeURIComponent(destination) + '&code=private-code&state=private-state');
+  page.auth.isAuthenticated = async () => false;
+  page.auth.handleRedirectCallback = async () => { throw Object.assign(new Error('Invalid state'), { details: 'private-details' }); };
+  page._init(page.auth);
+  await flush();
+  assert.match(page.elements['page-title-heading'].textContent, /could not be completed/);
+  assert.deepEqual(JSON.parse(JSON.stringify(page.errors)), [
+    ['[tc-auth-lib] handleRedirectCallback() error', { reason: 'invalid_state', hasCode: true, hasState: true }]
+  ]);
+  const retry = new URL(page.elements.loading_message_p.link.href);
+  assert.deepEqual([...retry.searchParams], [['retUrl', destination]]);
+  assert.equal(page.writes.length, 0);
 });

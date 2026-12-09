@@ -62,7 +62,6 @@ const authSetup = function () {
 
     var auth0 = null;
     var isAuthenticated = false;
-    var idToken = null;
     var callRefreshTokenFun = null;
     var host = window.location.protocol + "//" + window.location.host
     const trustedDomains = ['www.topcoder.com', 'www.topcoder-dev.com', 'topcoder-dev.com', 'topcoder.com', 'wipro.com'];
@@ -76,23 +75,21 @@ const authSetup = function () {
         logger(label, details);
     }
 
-    function getAuthErrorContext(extra) {
-        const context = {
-            url: window.location.href,
-            error: qs['error'],
-            error_description: qs['error_description'],
-            state: qs['state'],
-            code: qs['code'],
-            appUrl: appUrl,
-            returnAppUrl: returnAppUrl,
-            domain: domain
-        };
-        if (extra && typeof extra === 'object') {
-            Object.keys(extra).forEach(function (key) {
-                context[key] = extra[key];
-            });
+    function getAuthErrorContext(error) {
+        // SDK messages, redirect URLs and callback query values can contain credentials.
+        const knownErrors = ['access_denied', 'invalid_grant', 'invalid_request', 'login_required',
+            'interaction_required', 'consent_required', 'timeout', 'server_error', 'temporarily_unavailable'];
+        let reason = [error && error.error, error && error.code, error && error.message, qs.error]
+            .find(value => knownErrors.includes(value));
+        if (!reason && error) {
+            if (error.message === 'Invalid state') reason = 'invalid_state';
+            if (error.message === "Timeout when executing 'fetch'" || error.message === 'Timeout') reason = 'timeout';
         }
-        return context;
+        return {
+            reason: reason || 'unknown_error',
+            hasCode: Boolean(qs.code),
+            hasState: Boolean(qs.state)
+        };
     }
 
     const urlValidator = function (url) {
@@ -153,7 +150,7 @@ const authSetup = function () {
                 showRecoveryError();
                 return;
             }
-            logError("Error occurred in initializing auth0 object", getAuthErrorContext({ errorObject: e }));
+            logError("Error occurred in initializing auth0 object", getAuthErrorContext(e));
             if (window.parent === window) showRecoveryError();
         });
         if (!recovery) window.addEventListener("message", receiveMessage, false);
@@ -166,19 +163,11 @@ const authSetup = function () {
 
         // Capture runtime failures that can appear as generic "unrecoverable_error" in UI.
         window.addEventListener("error", function (event) {
-            logError("Window runtime error", getAuthErrorContext({
-                message: event && event.message,
-                filename: event && event.filename,
-                lineno: event && event.lineno,
-                colno: event && event.colno,
-                errorObject: event && event.error
-            }));
+            logError("Window runtime error", getAuthErrorContext(event && event.error));
         });
 
         window.addEventListener("unhandledrejection", function (event) {
-            logError("Unhandled promise rejection", getAuthErrorContext({
-                reason: event && event.reason
-            }));
+            logError("Unhandled promise rejection", getAuthErrorContext(event && event.reason));
         });
     };
 
@@ -203,10 +192,10 @@ const authSetup = function () {
         const message = document.getElementById('loading_message_p');
         message.textContent = 'If this continues, contact Topcoder Support. ';
         const destination = appUrl || returnAppUrl;
-        if (recovery && urlValidator(destination)) {
+        if (destination && urlValidator(destination)) {
             const link = document.createElement('a');
             link.textContent = 'Try signing in again';
-            link.href = host + '?recoverSession=1&retUrl=' + encodeURIComponent(destination);
+            link.href = host + (recovery ? '?recoverSession=1&retUrl=' : '?retUrl=') + encodeURIComponent(destination);
             if (utmSource) link.href += '&utm_source=' + encodeURIComponent(utmSource);
             message.appendChild(link);
         }
@@ -271,13 +260,12 @@ const authSetup = function () {
             return recoverSession();
         }
         if (qs['code'] && qs['state']) {
-            auth0.handleRedirectCallback().then(function (data) {
-                logger('handleRedirectCallback() success: ', data);
-                showAuth0Info();
+            auth0.handleRedirectCallback().then(function () {
                 storeToken();
             }).catch(function (e) {
                 if (requiresActivation(e)) { showActivationRequired(); return; }
-                logError("handleRedirectCallback() error", getAuthErrorContext({ errorObject: e }));
+                logError("handleRedirectCallback() error", getAuthErrorContext(e));
+                showRecoveryError();
             });
         } else if (shouldLogout) {
             host = returnAppUrl ? decodeURIComponent(returnAppUrl) : host;
@@ -287,9 +275,7 @@ const authSetup = function () {
             login();
         } else if (qs['error'] && qs['state']) {
             var error_description = encode(qs['error_description']);
-            logError("Error in executing callback()", getAuthErrorContext({
-                encoded_error_description: error_description
-            }));
+            logError("Error in executing callback()", getAuthErrorContext());
             showLoginError(error_description, appUrl);
         } else {
             logger("User already logged in", true);
@@ -367,16 +353,6 @@ const authSetup = function () {
         });
     }
 
-    const showAuth0Info = function () {
-        auth0.getUser().then(function (user) {
-            logger("User Profile: ", user);
-        });
-        auth0.getIdTokenClaims().then(function (claims) {
-            idToken = claims.__raw;
-            logger("JWT Token: ", idToken);
-        });
-    };
-
     function loginOptions() {
         return {
             redirect_uri: host + '?appUrl=' + returnAppUrl,
@@ -396,7 +372,6 @@ const authSetup = function () {
                 auth0.isAuthenticated().then(function (isAuthenticated) {
                     isAuthenticated = isAuthenticated;
                     if (isAuthenticated) {
-                        showAuth0Info();
                         storeToken();
                         postLogin();
                     }
@@ -687,7 +662,7 @@ const authSetup = function () {
             messageElement.innerHTML = message;
             document.getElementById("loading_message_p").innerHTML = messageElement.value + " <a href=" + linkUrl + ">click here</a>";
         } catch (err) {
-            logError("Error in changing loading message", getAuthErrorContext({ errorObject: err }))
+            logError("Error in changing loading message", getAuthErrorContext(err))
         }
     }
 
