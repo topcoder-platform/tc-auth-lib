@@ -7,18 +7,18 @@ const hasVerifiedEmail = require('../web-assets/js/email-verification');
 function accounts(claims, search = '', cookieToken, hostname = 'accounts-auth0.topcoder-dev.com') {
   const writes = [], redirects = [], messages = [];
   const location = { search, protocol: 'https:', host: hostname, hostname, assign: value => redirects.push(value), replace: value => redirects.push(value) };
-  let cookie = cookieToken ? `tcjwt=${cookieToken}` : '';
+  const jar = new Map(cookieToken ? [['tcjwt', cookieToken]] : []);
   const elements = { 'page-title-heading': {}, loading_message_p: { appendChild(link) { this.link = link; } } };
   const document = { getElementById: id => elements[id], createElement: () => ({}), getElementsByTagName: () => ({ item: () => ({ appendChild() {} }) }) };
-  Object.defineProperty(document, 'cookie', { get: () => cookie, set(value) { writes.push(value); if (value.startsWith('tcjwt=')) cookie = value.split(';')[0]; } });
-  const context = vm.createContext({ window: { location }, location, document, hasVerifiedEmail, console, URL, clearInterval() {}, setInterval() {}, atob: value => Buffer.from(value, 'base64').toString('binary') });
+  Object.defineProperty(document, 'cookie', { get: () => [...jar].map(pair => pair.join('=')).join('; '), set(value) { writes.push(value); const [name, data] = value.split(';')[0].split('='); jar.set(name, data); } });
+  const context = vm.createContext({ window: { location, parent: { postMessage: message => messages.push(message.type) } }, location, document, hasVerifiedEmail, console, URL, clearInterval() {}, setInterval() {}, atob: value => Buffer.from(value, 'base64').toString('binary') });
   const source = fs.readFileSync(require.resolve('../web-assets/js/setupAuth0WithRedirect.js'), 'utf8')
     .replace('    init();', '    return { storeToken, receiveMessage, isLoggedIn, _init, setAuth(value) { auth0 = value; } };');
   vm.runInContext(source + '\nthis.api = authSetup();', context);
   const token = `header.${Buffer.from(JSON.stringify({ iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300, ...claims })).toString('base64url')}.signature`;
   const auth = { getIdTokenClaims: async () => ({ ...claims, __raw: token }), getTokenSilently: async () => token };
   context.api.setAuth(auth);
-  return { ...context.api, auth, token, elements, writes, redirects, messages, refresh() { context.api.receiveMessage({ data: { type: 'REFRESH_TOKEN' }, origin: 'https://www.topcoder-dev.com', source: { postMessage: message => messages.push(message.type) } }); } };
+  return { ...context.api, auth, token, elements, writes, redirects, messages, refresh() { context.api.receiveMessage({ data: { type: 'REFRESH_TOKEN' }, origin: 'https://www.topcoder-dev.com', source: context.window.parent }); } };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
@@ -40,11 +40,12 @@ test('verified active member can establish cookies', async () => {
   assert.equal(page.redirects.length, 0);
 });
 
-test('cached unverified cookie cannot satisfy iframe refresh', () => {
+test('cached unverified cookie cannot satisfy iframe refresh', async () => {
   const first = accounts({ active: true });
   const page = accounts({}, '', first.token);
   assert.equal(page.isLoggedIn(), false);
   page.refresh();
+  await flush();
   assert.deepEqual(page.messages, ['FAILURE']);
   assert.ok(page.writes.some(value => value.startsWith('tcjwt=') && value.includes('1970')));
 });
@@ -61,24 +62,18 @@ test('verification rejects attacker namespaces, conflicts, and machine flags in 
 });
 
 test('connector rejects cached and refreshed tokens without verification', async () => {
-  for (const cached of [true, false]) {
-    let listener;
-    const source = fs.readFileSync(require.resolve('../src/connector-wrapper.js'), 'utf8').replace(/export function /g, 'function ');
-    const payload = { handle: 'member', exp: Math.floor(Date.now() / 1000) + 300 };
-    const context = vm.createContext({
-      require(name) {
-        if (name.includes('email-verification')) return hasVerifiedEmail;
-        if (name === './token') return { getToken: () => 'token', isTokenExpired: () => !cached, decodeToken: () => payload };
-        if (name === './iframe') return { createFrame: () => ({ contentWindow: { postMessage() { queueMicrotask(() => listener({ data: { type: 'SUCCESS' } })); } } }) };
-        throw new Error(name);
-      },
-      window: { addEventListener(_type, callback) { listener = callback; }, removeEventListener() {} }, console,
-    });
-    vm.runInContext(source + '\nconfigureConnector({ connectorUrl: "https://accounts.example.com" }); iframe.onload(); this.getFreshToken = getFreshToken;', context);
-    await assert.rejects(context.getFreshToken(), /EMAIL_VERIFICATION_REQUIRED/);
-    payload.emailVerified = true;
-    assert.equal(await context.getFreshToken(), 'token');
-  }
+  const payload = { handle: 'member', exp: Math.floor(Date.now() / 1000) + 300 };
+  const source = fs.readFileSync(require.resolve('../src/connector-wrapper.js'), 'utf8').replace(/export (async )?function /g, '$1function ');
+  const context = vm.createContext({ require(name) {
+    if (name.includes('email-verification')) return hasVerifiedEmail;
+    if (name.includes('session-connector')) return () => async () => 'token';
+    if (name === './token') return { decodeToken: () => payload };
+    throw new Error(name);
+  }, console });
+  vm.runInContext(source + '\nconfigureConnector({ connectorUrl: "https://accounts.example.com" }); this.getFreshToken = getFreshToken;', context);
+  await assert.rejects(context.getFreshToken(), /EMAIL_VERIFICATION_REQUIRED/);
+  payload.emailVerified = true;
+  assert.equal(await context.getFreshToken(), 'token');
 });
 
 const issued = Math.floor(Date.now() / 1000) - 120;
@@ -159,4 +154,30 @@ test('dev iframe renews an overlong cookie and refuses an incompatible replaceme
     assert.deepEqual(page.messages, [expected]);
   }
   assert.equal(accounts(legacy, '', old, 'accounts-auth0.topcoder.com').isLoggedIn(), true);
+});
+
+for (const hostname of ['accounts-auth0.topcoder.com', 'accounts-auth0.topcoder-dev.com']) {
+  test('renews after both one-day cookies expire on ' + hostname, async () => {
+    const page = accounts({ ...fresh, 'https://topcoder.com/tcsso': 'new-sso' }, '', undefined, hostname);
+    let exchanges = 0;
+    page.auth.getTokenSilently = async options => { exchanges++; assert.equal(options.ignoreCache, true); };
+    page.refresh();
+    page.refresh();
+    await flush();
+    assert.equal(exchanges, 1);
+    assert.deepEqual(page.messages, ['SUCCESS', 'SUCCESS']);
+    for (const [key, value] of [['tcjwt', page.token], ['tcsso', 'new-sso']]) {
+      const cookie = page.writes.find(line => line.startsWith(key + '=' + value + ';'));
+      assert.ok(cookie.includes('expires=' + new Date(fresh.exp * 1000).toUTCString()));
+      assert.match(cookie, /Secure; SameSite=Lax; path=\//);
+    }
+  });
+}
+test('a rejected grant leaves cookies untouched and reports failure', async () => {
+  const page = accounts(fresh);
+  page.auth.getTokenSilently = async () => { throw Object.assign(new Error('revoked'), { error: 'invalid_grant' }); };
+  page.refresh();
+  await flush();
+  assert.deepEqual(page.messages, ['FAILURE']);
+  assert.deepEqual(page.writes, []);
 });
