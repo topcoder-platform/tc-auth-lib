@@ -46,8 +46,11 @@ const authSetup = function () {
     const IframeLogoutRequestType = "LOGOUT_REQUEST";
     const enterpriseCustomers = ['zurich', 'cs'];
     const mode = qs['mode'] || 'signIn';
-    const devSession = window.location.hostname === 'accounts-auth0.topcoder-dev.com';
-    const recovery = devSession && qs['recoverSession'] === '1';
+    const accountsDomain = {
+        'accounts-auth0.topcoder.com': 'topcoder.com',
+        'accounts-auth0.topcoder-dev.com': 'topcoder-dev.com'
+    }[window.location.hostname];
+    const recovery = accountsDomain && qs['recoverSession'] === '1';
     let returnAppUrl = recovery ? qs['retUrl'] : handleSpecificReturnUrl(qs['retUrl'], 'retUrl');
     let appUrl = qs['appUrl'] || false;
     const discord_pattern = '{{DISCORD_URL_PATTERN}}';
@@ -100,7 +103,7 @@ const authSetup = function () {
 
             if (recovery) {
                 return parsedUrl.protocol === 'https:' && !parsedUrl.username && !parsedUrl.password && !parsedUrl.port
-                    && (hostname === 'topcoder-dev.com' || hostname.endsWith('.topcoder-dev.com'));
+                    && (hostname === accountsDomain || hostname.endsWith('.' + accountsDomain));
             }
 
             const isTrustedUrl = trustedDomains.some(domain =>
@@ -176,9 +179,9 @@ const authSetup = function () {
         catch (error) { return false; }
     }
 
-    // Dev APIs limit the original issued lifetime, even near the end of an old session.
+    // The APIs limit the original issued lifetime, even near the end of an old session.
     function hasCompatibleLifetime(token) {
-        if (!devSession) return true;
+        if (!accountsDomain) return true;
         try {
             const { iat, exp } = decodeToken(token);
             return Number.isFinite(iat) && Number.isFinite(exp) && exp > iat && exp - iat <= 86400;

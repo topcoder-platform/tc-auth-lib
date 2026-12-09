@@ -153,7 +153,8 @@ test('dev iframe renews an overlong cookie and refuses an incompatible replaceme
     await flush();
     assert.deepEqual(page.messages, [expected]);
   }
-  assert.equal(accounts(legacy, '', old, 'accounts-auth0.topcoder.com').isLoggedIn(), true);
+  assert.equal(accounts(legacy, '', old, 'accounts-auth0.topcoder.com').isLoggedIn(), false);
+  assert.equal(accounts(fresh, '', accounts(fresh).token, 'accounts-auth0.topcoder.com').isLoggedIn(), true);
 });
 
 for (const hostname of ['accounts-auth0.topcoder.com', 'accounts-auth0.topcoder-dev.com']) {
@@ -195,4 +196,16 @@ test('failed interactive callback reports a safe reason and offers a fresh login
   const retry = new URL(page.elements.loading_message_p.link.href);
   assert.deepEqual([...retry.searchParams], [['retUrl', destination]]);
   assert.equal(page.writes.length, 0);
+});
+
+test('production recovery returns to the exact production URL and rejects dev destinations', async () => {
+  const url = 'https://work.topcoder.com/tasks?project=42#details';
+  const prod = 'accounts-auth0.topcoder.com';
+  const page = accounts(fresh, '?recoverSession=1&retUrl=' + encodeURIComponent(url), accounts(legacy).token, prod);
+  await page._init(page.auth);
+  assert.deepEqual(page.redirects, [url]);
+  const crossEnvironment = accounts(fresh, entry, undefined, prod);
+  await crossEnvironment._init(crossEnvironment.auth);
+  assert.deepEqual(crossEnvironment.redirects, []);
+  assert.match(crossEnvironment.elements['page-title-heading'].textContent, /could not be completed/);
 });
