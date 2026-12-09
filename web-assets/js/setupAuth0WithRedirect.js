@@ -28,8 +28,11 @@ const authSetup = function () {
     const onboardingWizardUrl = 'https://onboarding.{{DOMAIN}}/';
   
     const clientId = '{{AUTH0_CLIENT_ID}}';
-    const useLocalStorage = false;
-    const useRefreshTokens = false;
+    let clientReady;
+    let renewal;
+    let sessionChanged = false;
+    const logoutMarker = 'tcAccountsLoggedOut';
+    const sessionChangeKey = 'tc-accounts-session-change';
     const tcJWTCookie = 'tcjwt';
     const tcSSOCookie = 'tcsso';
     const refreshTokenInterval = 30000; // in milliseconds
@@ -43,7 +46,9 @@ const authSetup = function () {
     const IframeLogoutRequestType = "LOGOUT_REQUEST";
     const enterpriseCustomers = ['zurich', 'cs'];
     const mode = qs['mode'] || 'signIn';
-    let returnAppUrl = handleSpecificReturnUrl(qs['retUrl'], 'retUrl');
+    const devSession = window.location.hostname === 'accounts-auth0.topcoder-dev.com';
+    const recovery = devSession && qs['recoverSession'] === '1';
+    let returnAppUrl = recovery ? qs['retUrl'] : handleSpecificReturnUrl(qs['retUrl'], 'retUrl');
     let appUrl = qs['appUrl'] || false;
     const discord_pattern = '{{DISCORD_URL_PATTERN}}';
 
@@ -51,13 +56,12 @@ const authSetup = function () {
         (utmSource != 'undefined') &&
         (enterpriseCustomers.indexOf(utmSource) > -1)) {
         domain = "{{AUTH0DOMAIN}}";
-        returnAppUrl += '&utm_source=' + utmSource;
+        if (!recovery) returnAppUrl += '&utm_source=' + utmSource;
     }
 
 
     var auth0 = null;
     var isAuthenticated = false;
-    var idToken = null;
     var callRefreshTokenFun = null;
     var host = window.location.protocol + "//" + window.location.host
     const trustedDomains = ['www.topcoder.com', 'www.topcoder-dev.com', 'topcoder-dev.com', 'topcoder.com', 'wipro.com'];
@@ -71,30 +75,33 @@ const authSetup = function () {
         logger(label, details);
     }
 
-    function getAuthErrorContext(extra) {
-        const context = {
-            url: window.location.href,
-            error: qs['error'],
-            error_description: qs['error_description'],
-            state: qs['state'],
-            code: qs['code'],
-            appUrl: appUrl,
-            returnAppUrl: returnAppUrl,
-            domain: domain
-        };
-        if (extra && typeof extra === 'object') {
-            Object.keys(extra).forEach(function (key) {
-                context[key] = extra[key];
-            });
+    function getAuthErrorContext(error) {
+        // SDK messages, redirect URLs and callback query values can contain credentials.
+        const knownErrors = ['access_denied', 'invalid_grant', 'invalid_request', 'login_required',
+            'interaction_required', 'consent_required', 'timeout', 'server_error', 'temporarily_unavailable'];
+        let reason = [error && error.error, error && error.code, error && error.message, qs.error]
+            .find(value => knownErrors.includes(value));
+        if (!reason && error) {
+            if (error.message === 'Invalid state') reason = 'invalid_state';
+            if (error.message === "Timeout when executing 'fetch'" || error.message === 'Timeout') reason = 'timeout';
         }
-        return context;
+        return {
+            reason: reason || 'unknown_error',
+            hasCode: Boolean(qs.code),
+            hasState: Boolean(qs.state)
+        };
     }
 
     const urlValidator = function (url) {
         try {
-            const decodedUrl = decodeURIComponent(url);
-            const parsedUrl = new URL(decodedUrl);
+            // Recovery destinations have already been decoded once by the query parser.
+            const parsedUrl = new URL(recovery ? url : decodeURIComponent(url));
             const hostname = parsedUrl.hostname.toLowerCase();
+
+            if (recovery) {
+                return parsedUrl.protocol === 'https:' && !parsedUrl.username && !parsedUrl.password && !parsedUrl.port
+                    && (hostname === 'topcoder-dev.com' || hostname.endsWith('.topcoder-dev.com'));
+            }
 
             const isTrustedUrl = trustedDomains.some(domain =>
               hostname === domain || hostname.endsWith('.' + domain)
@@ -110,44 +117,121 @@ const authSetup = function () {
 
     const init = function () {
         if ((!!returnAppUrl && !urlValidator(returnAppUrl)) || (!!appUrl && !urlValidator(appUrl))) {
+            if (recovery) showRecoveryError();
             return;
         }
-        correctOldUrl();
+        if (!recovery) correctOldUrl();
         changeWindowMessage();
-        createAuth0Client({
+        // Only the two configured tenant aliases may receive a refresh credential.
+        const existing = getCookie(tcJWTCookie);
+        if (existing && !utmSource) {
+            try {
+                const issuer = new URL(decodeToken(existing).iss).origin;
+                if (issuer === 'https://{{AUTH0DOMAIN}}') domain = '{{AUTH0DOMAIN}}';
+            } catch (_) { /* Missing or malformed cookies cannot select an issuer. */ }
+        }
+        clientReady = createAuth0Client({
             domain: domain,
             client_id: clientId,
-            cacheLocation: useLocalStorage
-                ? 'localstorage'
-                : 'memory',
-            useRefreshTokens: useRefreshTokens
-        }).then(_init).catch(function (e) {
-            logError("Error occurred in initializing auth0 object", getAuthErrorContext({ errorObject: e }));
-            window.location.reload();
+            cacheLocation: 'memory',
+            useRefreshTokens: true
+        }).then(async function (client) {
+            // A restarted tab can still have a valid member JWT after the SDK hint
+            // has expired. Acquire its in-memory grant while SSO is available.
+            if (window.parent !== window && !shouldLogout && !getCookie(logoutMarker) && isLoggedIn()
+                && !await client.isAuthenticated()) {
+                try { await client.getTokenSilently({ timeoutInSeconds: 15 }); }
+                catch (_) { /* Keep the valid cookies and retry on their renewal schedule. */ }
+            }
+            return client;
         });
-        window.addEventListener("message", receiveMessage, false);
+        clientReady.then(_init).catch(function (e) {
+            if (recovery) {
+                showRecoveryError();
+                return;
+            }
+            logError("Error occurred in initializing auth0 object", getAuthErrorContext(e));
+            if (window.parent === window) showRecoveryError();
+        });
+        if (!recovery) window.addEventListener("message", receiveMessage, false);
+        window.addEventListener('storage', function (event) {
+            if (event.key === sessionChangeKey && window.parent !== window) {
+                sessionChanged = true;
+                window.location.reload();
+            }
+        });
 
         // Capture runtime failures that can appear as generic "unrecoverable_error" in UI.
         window.addEventListener("error", function (event) {
-            logError("Window runtime error", getAuthErrorContext({
-                message: event && event.message,
-                filename: event && event.filename,
-                lineno: event && event.lineno,
-                colno: event && event.colno,
-                errorObject: event && event.error
-            }));
+            logError("Window runtime error", getAuthErrorContext(event && event.error));
         });
 
         window.addEventListener("unhandledrejection", function (event) {
-            logError("Unhandled promise rejection", getAuthErrorContext({
-                reason: event && event.reason
-            }));
+            logError("Unhandled promise rejection", getAuthErrorContext(event && event.reason));
         });
     };
 
     function isVerifiedToken(token) {
         try { return hasVerifiedEmail(decodeToken(token)); }
         catch (error) { return false; }
+    }
+
+    // Dev APIs limit the original issued lifetime, even near the end of an old session.
+    function hasCompatibleLifetime(token) {
+        if (!devSession) return true;
+        try {
+            const { iat, exp } = decodeToken(token);
+            return Number.isFinite(iat) && Number.isFinite(exp) && exp > iat && exp - iat <= 86400;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function showRecoveryError() {
+        document.getElementById('page-title-heading').textContent = 'Sign-in could not be completed';
+        const message = document.getElementById('loading_message_p');
+        message.textContent = 'If this continues, contact Topcoder Support. ';
+        const destination = appUrl || returnAppUrl;
+        if (destination && urlValidator(destination)) {
+            const link = document.createElement('a');
+            link.textContent = 'Try signing in again';
+            link.href = host + (recovery ? '?recoverSession=1&retUrl=' : '?retUrl=') + encodeURIComponent(destination);
+            if (utmSource) link.href += '&utm_source=' + encodeURIComponent(utmSource);
+            message.appendChild(link);
+        }
+    }
+
+    async function recoverSession() {
+        const callback = !!appUrl;
+        try {
+            if (callback) {
+                await auth0.handleRedirectCallback();
+            } else {
+                const previous = getCookie(tcJWTCookie);
+                if (previous && !hasCompatibleLifetime(previous)) {
+                    clearCookie(tcJWTCookie);
+                    clearCookie(tcSSOCookie);
+                }
+                await auth0.getTokenSilently({ ignoreCache: true, timeoutInSeconds: 15 });
+            }
+            const claims = await auth0.getIdTokenClaims();
+            if (!claims || !hasCompatibleLifetime(claims.__raw) || isTokenExpired(claims.__raw)) {
+                throw new Error('Session lifetime is incompatible');
+            }
+            await storeToken(claims);
+        } catch (error) {
+            if (requiresActivation(error)) {
+                showActivationRequired();
+            } else if (callback) {
+                showRecoveryError();
+            } else {
+                const options = loginOptions();
+                options.redirect_uri = host + '?appUrl=' + encodeURIComponent(returnAppUrl) + '&recoverSession=1';
+                if (utmSource) options.redirect_uri += '&utm_source=' + encodeURIComponent(utmSource);
+                options.prompt = 'login';
+                await auth0.loginWithRedirect(options).catch(showRecoveryError);
+            }
+        }
     }
 
     function requiresActivation(error) {
@@ -168,14 +252,20 @@ const authSetup = function () {
             showActivationRequired();
             return;
         }
+        if (recovery) {
+            if (!urlValidator(appUrl || returnAppUrl)) {
+                showRecoveryError();
+                return;
+            }
+            return recoverSession();
+        }
         if (qs['code'] && qs['state']) {
-            auth0.handleRedirectCallback().then(function (data) {
-                logger('handleRedirectCallback() success: ', data);
-                showAuth0Info();
+            auth0.handleRedirectCallback().then(function () {
                 storeToken();
             }).catch(function (e) {
                 if (requiresActivation(e)) { showActivationRequired(); return; }
-                logError("handleRedirectCallback() error", getAuthErrorContext({ errorObject: e }));
+                logError("handleRedirectCallback() error", getAuthErrorContext(e));
+                showRecoveryError();
             });
         } else if (shouldLogout) {
             host = returnAppUrl ? decodeURIComponent(returnAppUrl) : host;
@@ -185,9 +275,7 @@ const authSetup = function () {
             login();
         } else if (qs['error'] && qs['state']) {
             var error_description = encode(qs['error_description']);
-            logError("Error in executing callback()", getAuthErrorContext({
-                encoded_error_description: error_description
-            }));
+            logError("Error in executing callback()", getAuthErrorContext());
             showLoginError(error_description, appUrl);
         } else {
             logger("User already logged in", true);
@@ -203,98 +291,87 @@ const authSetup = function () {
         });
     };
 
-    const refreshToken = function () {
-        let d = new Date();
-        logger('checking token status at: ', `${d.getHours()}::${d.getMinutes()}::${d.getSeconds()} `);
-        var token = getCookie(tcJWTCookie);
-        if (token && !isVerifiedToken(token)) {
-            clearInterval(callRefreshTokenFun);
-            clearAllCookies();
-            return;
-        }
-        if (!token || isTokenExpired(token)) {
-            logger('refreshing token... at: ', `${d.getHours()}::${d.getMinutes()}::${d.getSeconds()} `);
-            try {
-                let issuerHostname = "";
-                if (token) {
-                    let tokenJson = decodeToken(token);
-                    let issuer = tokenJson.iss;
-                    issuerHostname = extractHostname(issuer);
-                }
-                if (issuerHostname && domain !== issuerHostname) {
-                    domain = issuerHostname;
-                    logger("reintialize auth0 for new domain..", domain);
-                    createAuth0Client({
-                        domain: domain,
-                        client_id: clientId,
-                        cacheLocation: useLocalStorage
-                            ? 'localstorage'
-                            : 'memory',
-                        useRefreshTokens: useRefreshTokens
-                    }).then(function (newAuth0Obj) {
-                        auth0 = newAuth0Obj;
-                        auth0.getTokenSilently().then(function (token) {
-                            showAuth0Info();
-                            storeToken();
-                            logger("refreshing token for new domain..", domain);
-                        }).catch(function (e) {
-                            logger("Error in refreshing token: ", e)
-                            if (e.error && ((e.error == "login_required") || (e.error == "timeout"))) {
-                                clearInterval(callRefreshTokenFun);
-                                clearAllCookies();
-                            }
-                        }
-                        );
-                    });
-                } else {
-                    auth0.getTokenSilently().then(function (token) {
-                        showAuth0Info();
-                        storeToken();
-                    }).catch(function (e) {
-                        logger("Error in refreshing token: ", e)
-                        if (e.error && ((e.error == "login_required") || (e.error == "timeout"))) {
-                            clearInterval(callRefreshTokenFun);
-                            clearAllCookies();
-                        }
-                    }
-                    );
-                }
-            } catch (e) {
-                logger("Error in refresh token function ", e.message)
-            }
-        }
-        else {
-            logger('Token is still valid.');
-        }
-    };
+    // The poller and all iframe requests share one exchange. In a new browser
+    // context the SDK falls back to silent SSO when its memory cache is empty.
+    function renewCookies() {
+        if (!renewal) renewal = exchange().finally(function () { renewal = null; });
+        return renewal;
+    }
 
-    const showAuth0Info = function () {
-        auth0.getUser().then(function (user) {
-            logger("User Profile: ", user);
+    async function exchange() {
+        const before = getCookie(tcJWTCookie);
+        if (before && !isVerifiedToken(before)) {
+            clearAllCookies();
+            throw new Error('EMAIL_VERIFICATION_REQUIRED');
+        }
+        if (isLoggedIn()) return;
+        if (getCookie(logoutMarker)) throw Object.assign(new Error('Signed out'), { error: 'login_required' });
+        const client = auth0 || await clientReady;
+        await client.getTokenSilently({ ignoreCache: true, timeoutInSeconds: 15 });
+        const claims = await client.getIdTokenClaims();
+        const current = getCookie(tcJWTCookie);
+        if (sessionChanged || getCookie(logoutMarker) || (current && current !== before)) {
+            if (!sessionChanged && !getCookie(logoutMarker) && isLoggedIn()) return;
+            throw new Error('Session changed during renewal');
+        }
+        if (!writeSessionCookies(claims)) {
+            clearAllCookies();
+            throw new Error('EMAIL_VERIFICATION_REQUIRED');
+        }
+        if (callRefreshTokenFun == null) callRefreshTokenFun = setInterval(refreshToken, refreshTokenInterval);
+    }
+
+    function writeSessionCookies(claims) {
+        const active = Object.keys(claims).find(key => key === 'active' || key.endsWith('/active'));
+        if (claims[active] !== true || !hasVerifiedEmail(claims)) return false;
+        const token = claims.__raw;
+        const expiry = getTokenExpirationDate(token);
+        if (!expiry || !Number.isFinite(expiry.getTime()) || !hasCompatibleLifetime(token) || isTokenExpired(token)) {
+            throw new Error('Session lifetime is incompatible');
+        }
+        const ssoKey = Object.keys(claims).find(key => key === tcSSOCookie || key.endsWith('/' + tcSSOCookie));
+        const sso = claims[ssoKey] || '';
+        setDomainCookie(tcJWTCookie, token, expiry);
+        setDomainCookie(tcSSOCookie, sso, expiry);
+        if (getCookie(tcJWTCookie) !== token || (getCookie(tcSSOCookie) || '') !== sso) {
+            throw new Error('Unable to store renewed session cookies');
+        }
+        return true;
+    }
+
+    function notifySessionChange() {
+        try { window.localStorage.setItem(sessionChangeKey, String(Date.now())); }
+        catch (_) { /* Storage can be disabled by browser privacy settings. */ }
+    }
+
+    function refreshToken() {
+        return renewCookies().catch(function (error) {
+            if (error.error === 'login_required' || error.error === 'invalid_grant' || requiresActivation(error)) {
+                clearInterval(callRefreshTokenFun);
+                callRefreshTokenFun = null;
+            }
         });
-        auth0.getIdTokenClaims().then(function (claims) {
-            idToken = claims.__raw;
-            logger("JWT Token: ", idToken);
-        });
-    };
+    }
+
+    function loginOptions() {
+        return {
+            redirect_uri: host + '?appUrl=' + returnAppUrl,
+            reg_source: regSource,
+            utm_source: utmSource,
+            utm_campaign: utmCampaign,
+            utm_medium: utmMedium,
+            returnUrl: returnAppUrl,
+            mode: mode
+        };
+    }
 
     const login = function () {
         logger('returnUrl', returnAppUrl);
-        auth0
-            .loginWithRedirect({
-                redirect_uri: host + '?appUrl=' + returnAppUrl,
-                reg_source: regSource,
-                utm_source: utmSource,
-                utm_campaign: utmCampaign,
-                utm_medium: utmMedium,
-                returnUrl: returnAppUrl,
-                mode: mode
-            })
+        auth0.loginWithRedirect(loginOptions())
             .then(function () {
                 auth0.isAuthenticated().then(function (isAuthenticated) {
                     isAuthenticated = isAuthenticated;
                     if (isAuthenticated) {
-                        showAuth0Info();
                         storeToken();
                         postLogin();
                     }
@@ -303,6 +380,9 @@ const authSetup = function () {
     };
 
     const logout = function () {
+        sessionChanged = true;
+        document.cookie = logoutMarker + '=1; Secure; SameSite=Lax; path=/';
+        notifySessionChange();
         clearAllCookies();
         auth0.logout({
             returnTo: host
@@ -324,7 +404,7 @@ const authSetup = function () {
 
     const isLoggedIn = function () {
         var token = getCookie(tcJWTCookie);
-        try { return !!token && isVerifiedToken(token) && !isTokenExpired(token); }
+        try { return !!token && isVerifiedToken(token) && hasCompatibleLifetime(token) && !isTokenExpired(token); }
         catch (error) { return false; }
     };
 
@@ -355,15 +435,16 @@ const authSetup = function () {
         if (callRefreshTokenFun != null) {
             clearInterval(callRefreshTokenFun);
         }
+        // An anonymous connector waits for its parent to request authentication.
+        if (!getCookie(tcJWTCookie)) return;
         refreshToken();
         callRefreshTokenFun = setInterval(refreshToken, refreshTokenInterval);
     }
 
-    const storeToken = function () {
-        auth0.getIdTokenClaims().then(function (claims) {
-            idToken = claims.__raw;
+    const storeToken = function (renewedClaims) {
+        const claimsPromise = renewedClaims ? Promise.resolve(renewedClaims) : auth0.getIdTokenClaims();
+        return claimsPromise.then(function (claims) {
 
-            logger('Claims', JSON.stringify(claims));
             
             let showOnboardingWizard = false;
             Object.keys(claims).forEach(key => {
@@ -377,32 +458,9 @@ const authSetup = function () {
 
             logger('Show Onboarding Wizard', showOnboardingWizard);
 
-            let userActive = false;
-            Object.keys(claims).findIndex(function (key) {
-                if (key.includes('active')) {
-                    userActive = claims[key];
-                    return true;
-                }
-                return false;
-            });            
-            if (userActive === true && hasVerifiedEmail(claims)) {
-                let tcsso = '';
-                Object.keys(claims).findIndex(function (key) {
-                    if (key.includes(tcSSOCookie)) {
-                        tcsso = claims[key];
-                        return true;
-                    }
-                    return false;
-                });
-                logger('Storing token...', true);
-                try {
-                    const expiryDate = getTokenExpirationDate(idToken)
-                    setDomainCookie(tcJWTCookie, idToken, expiryDate);
-                    setDomainCookie(tcSSOCookie, tcsso, expiryDate);
-                } catch (e) {
-                    logger('Error occured in fecthing token expiry time', e.message);
-                }
-
+            if (writeSessionCookies(claims)) {
+                document.cookie = logoutMarker + '=; Max-Age=0; Secure; SameSite=Lax; path=/';
+                notifySessionChange();
                 if (showOnboardingWizard) {
                     logger('Take user to onboarding wizard', showOnboardingWizard);
                     if (showOnboardingWizard === 'useRetUrl') {
@@ -415,13 +473,14 @@ const authSetup = function () {
                     if (!appUrl && returnAppUrl) {
                         appUrl = returnAppUrl
                     }
-                    redirectToApp();
+                    if (recovery) window.location.replace(appUrl);
+                    else redirectToApp();
                 }
             } else {
-                logger("User active ? ", userActive);
                 showActivationRequired();
             }
         }).catch(function (e) {
+            if (recovery) throw e;
             logger("Error in fetching token from auth0: ", e);
         });
     };
@@ -556,121 +615,22 @@ const authSetup = function () {
     */
     function receiveMessage(e) {
         logger("received Event:", e);
-        if (e.data && e.data.type && e.origin) {
+        if (!e.origin || !e.source) return;
+        if (e.data && e.data.type && urlValidator(e.origin)) {
             if (e.data.type === IframeLogoutRequestType) {
                 host = e.origin;
                 logout();
             }
         }
-        if (e.data && e.data.type && e.data.type === "REFRESH_TOKEN") {
-            const token = getCookie(tcJWTCookie);
-            const failed = {
-                type: "FAILURE"
-            };
-            const success = {
-                type: "SUCCESS"
-            };
-
-            const informIt = function (payload) {
-                e.source.postMessage(payload, e.origin);
-            }
-            try {
-                const storeRefreshedToken = function (aObj) {
-                    aObj.getIdTokenClaims().then(function (claims) {
-                        idToken = claims.__raw;
-                        let userActive = false;
-                        Object.keys(claims).findIndex(function (key) {
-                            if (key.includes('active')) {
-                                userActive = claims[key];
-                                return true;
-                            }
-                            return false;
-                        });
-                        if (userActive === true && hasVerifiedEmail(claims)) {
-                            let tcsso = '';
-                            Object.keys(claims).findIndex(function (key) {
-                                if (key.includes(tcSSOCookie)) {
-                                    tcsso = claims[key];
-                                    return true;
-                                }
-                                return false;
-                            });
-                            logger('Storing refreshed token...', true);
-                            try {
-                                const expiryDate = getTokenExpirationDate(idToken)
-                                setDomainCookie(tcJWTCookie, idToken, expiryDate);
-                                setDomainCookie(tcSSOCookie, tcsso, expiryDate);
-                                informIt(success);
-                            } catch (e) {
-                                logger('Error occured in fecthing token expiry time', e.message);
-                                informIt(failed);
-                            }
-                        } else {
-                            logger("Refeshed token - user active ? ", userActive);
-                            clearAllCookies();
-                            informIt(failed);
-                        }
-                    }).catch(function (err) {
-                        logger("Refeshed token - error in fetching token from auth0: ", err);
-                        informIt(failed);
-                    });
-                };
-
-                const getToken = function (aObj) {
-                    aObj.getTokenSilently({ timeoutInSeconds: 60 }).then(function (token) {
-                        storeRefreshedToken(aObj);
-                    }).catch(function (err) {
-                        logger("receiveMessage: Error in refreshing token through iframe:", err)
-                        informIt(failed);
-                    });
-
-                };
-
-                // main execution start here
-                if (token && !isVerifiedToken(token)) {
-                    clearAllCookies();
-                    informIt(failed);
-                } else if (token && !isTokenExpired(token)) {
-                    informIt(success);
-                } else if (!token) {
-                    const auth0Session = getCookie('auth0.is.authenticated');
-                    logger('auth0 session available ?', auth0Session);
-                    if (auth0Session) {
-                        logger('auth session true', 1);
-                        if (!auth0) {
-                            createAuth0Client({
-                                domain: domain,
-                                client_id: clientId,
-                                cacheLocation: useLocalStorage
-                                    ? 'localstorage'
-                                    : 'memory',
-                                useRefreshTokens: useRefreshTokens
-                            }).then(function (newAuth0Obj) {
-                                getToken(newAuth0Obj);
-                            }).catch(function (e) {
-                                logger("Error occurred in re-initializing auth0 object: ", e);
-                                informIt(failed);
-                            });
-                        } else {
-                            getToken(auth0);
-                        }
-                    } else {
-                        informIt(failed);
-                    }
-
-                } else {
-                    if (auth0) {
-                        getToken(auth0);
-                    } else {
-                        informIt(failed);
-                    }
+        if (e.data && e.data.type === "REFRESH_TOKEN" && e.source === window.parent) {
+            renewCookies().then(
+                () => e.source.postMessage({ type: "SUCCESS" }, e.origin),
+                error => {
+                    const signedOut = ['login_required', 'consent_required', 'interaction_required', 'invalid_grant'].includes(error.error)
+                        || requiresActivation(error);
+                    e.source.postMessage({ type: "FAILURE", signedOut }, e.origin);
                 }
-            } catch (e) {
-                logger("error occured in iframe handler:", e.message);
-                informIt(failed);
-            }
-        } else {
-            // do nothing
+            );
         }
     }
 
@@ -695,24 +655,6 @@ const authSetup = function () {
         }
     }
 
-    function extractHostname(url) {
-        var hostname;
-        //find & remove protocol (http, ftp, etc.) and get hostname
-
-        if (url.indexOf("//") > -1) {
-            hostname = url.split('/')[2];
-        }
-        else {
-            hostname = url.split('/')[0];
-        }
-        //find & remove port number
-        hostname = hostname.split(':')[0];
-        //find & remove "?"
-        hostname = hostname.split('?')[0];
-
-        return hostname;
-    }
-
     function showLoginError(message, linkUrl) {
         try {
             document.getElementById("page-title-heading").innerText = "Alert";
@@ -720,7 +662,7 @@ const authSetup = function () {
             messageElement.innerHTML = message;
             document.getElementById("loading_message_p").innerHTML = messageElement.value + " <a href=" + linkUrl + ">click here</a>";
         } catch (err) {
-            logError("Error in changing loading message", getAuthErrorContext({ errorObject: err }))
+            logError("Error in changing loading message", getAuthErrorContext(err))
         }
     }
 
