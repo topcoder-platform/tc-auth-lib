@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
@@ -27,6 +28,11 @@ CACHE_CONTROL = {'.html': 'public, max-age=300, ' + EDGE_TTL,
                  '.js': 'public, max-age=3600, ' + EDGE_TTL,
                  '.css': 'public, max-age=3600, ' + EDGE_TTL}
 IMAGE_CACHE = 'public, max-age=86400, ' + EDGE_TTL
+# Pages and stylesheets link their own tree's assets with ?v=<source revision>, so a
+# release never pairs new HTML with a browser's cached JS, CSS or images.
+REFERENCES = {'.html': re.compile(r"""(\b(?:src|href)\s*=\s*)(["'])([^"'<>\s]+)\2"""),
+              '.css': re.compile(r"""(url\(\s*)(["']?)([^"'()\s]+)\2(?=\s*\))""")}
+VERSIONED = {'.js', '.css', '.png', '.svg', '.ico', '.jpg', '.gif'}
 OPERATIONS = {'sts': {'get-caller-identity'},
     's3api': {'get-object', 'head-object', 'put-object', 'get-bucket-versioning', 'list-objects-v2'},
     'cloudfront': {'get-distribution', 'create-invalidation', 'get-invalidation'}}
@@ -190,6 +196,35 @@ def file_digests(root):
     return files
 
 
+def version_references(m, root, sha):
+    """Append ?v=<revision> to each link a page or stylesheet makes to a file in its own tree."""
+    version = sha[:12]
+    for target in m['targets'].values():
+        tree = root / target['directory']
+        base = target['publicUrl'] + '/'
+        for page in tree.rglob('*'):
+            pattern = REFERENCES.get(page.suffix)
+            if not pattern:
+                continue
+            folder = page.parent.relative_to(tree).as_posix()
+
+            def stamp(match):
+                ref = match[3]
+                if '?' in ref or '#' in ref:
+                    return match[0]
+                if ref.startswith(base):
+                    path = ref[len(base):]
+                elif re.match(r'[A-Za-z][A-Za-z0-9+.-]*:|/', ref):
+                    return match[0]
+                else:
+                    path = posixpath.normpath(posixpath.join(folder, ref))
+                if (path.startswith('../') or Path(path).suffix.lower() not in VERSIONED or
+                        not (tree / path).is_file()):
+                    return match[0]
+                return match[1] + match[2] + ref + '?v=' + version + match[2]
+            page.write_text(pattern.sub(stamp, page.read_text(encoding='utf-8')), encoding='utf-8')
+
+
 def build(m, config, output):
     sha = check_job(m)
     variables = config_values(m, config)
@@ -210,6 +245,7 @@ def build(m, config, output):
         # Literal substitution: configuration is never evaluated by a shell or Perl.
         text = re.sub(r'\{\{([A-Z_0-9]+)\}\}', lambda match: variables[match[1]], text)
         p.write_bytes(text.encode('utf-8'))
+    version_references(m, root, sha)
     shutil.copyfile(root / 'diststatic/js/util.js', root / 'diststatic/js/country.js')
     files = file_digests(root)
     Path(output).write_text(json.dumps({'source': sha, 'environment': m['environment'],

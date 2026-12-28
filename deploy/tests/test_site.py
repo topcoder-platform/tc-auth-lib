@@ -184,6 +184,27 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(site.cache_control('css/custom.css'), 'public, max-age=3600, s-maxage=604800')
         self.assertEqual(site.cache_control('images/logo.PNG'), 'public, max-age=86400, s-maxage=604800')
 
+    def test_pages_and_stylesheets_link_their_own_assets_with_the_source_revision(self):
+        root = self.artifact()
+        v = '?v=' + 'a' * 12
+        index = (root / 'dist/index.html').read_text()
+        for asset in ('email-verification.js', 'setupAuth0WithRedirect.js', 'styles.css', 'images/logo.png'):
+            self.assertIn('"https://accounts-auth0.topcoder-dev.com/' + asset + v + '"', index)
+        self.assertIn('"https://cdn.userway.org/widget.js"', index)
+        self.assertIn('href="https://www.topcoder.com/privacy"', index)
+        signup = (root / 'dist/signup.html').read_text()
+        self.assertIn('src="signup.js' + v + '"', signup)
+        self.assertIn('href="./styles.css' + v + '"', signup)
+        # A different origin is not versioned, even if it serves this repository's static tree.
+        self.assertIn('"https://tc-public-static-files.topcoder.com/topcoder-auth/js/util.js"', signup)
+        styles = (root / 'dist/styles.css').read_text()
+        self.assertIn("url('./images/1.png" + v + "')", styles)
+        self.assertIn('url(./images/signup_bg.png' + v + ')', styles)
+        self.assertIn('url("./images/icons/arrow.svg")', styles)  # not in the build output
+        self.assertIn('/topcoder-auth/images/member-signin.png' + v, (root / 'diststatic/css/custom.css').read_text())
+        self.assertNotIn('?v=', (root / 'dist/setupAuth0WithRedirect.js').read_text())
+        self.assertNotIn(v + v, index)
+
 
 class FakeAWS:
     def __init__(self, manifest, root, mode=''):

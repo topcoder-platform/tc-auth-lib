@@ -86,9 +86,22 @@ Every page on www, platform-ui and profiles loads the Accounts iframe, so its as
 are cacheable. Uploads set `Cache-Control` by file type: HTML `max-age=300`, JS and
 CSS `max-age=3600`, images `max-age=86400`, all with `s-maxage=604800`. The edge
 TTL is only safe because each release invalidates the whole target prefix after
-uploading it. Keep that invalidation if the upload order or paths change. The
-distributions use the managed `CachingOptimized` cache policy, with compression
-on. S3 ignores query strings and cookies, so neither is part of the cache key.
+uploading it. Keep that invalidation if the upload order or paths change.
+
+The build appends `?v=<first 12 characters of the source revision>` to every
+`src`/`href` in a page and every `url()` in a stylesheet that points at a file in
+the same build tree. External links, page links and links to files outside the
+build are left alone. After a release, a browser that loads the new HTML always
+fetches the new JS, CSS and images, whatever it still has cached. Browser TTLs
+for those assets can therefore be raised later without risking mixed releases.
+Keep linking assets through `src`/`href`/`url()` so they are versioned. Other
+sites should link the Accounts page itself, not its scripts.
+
+The accounts distributions use the cache policy `accounts-auth0-<env>-assets`:
+the origin `Cache-Control` wins, compression is on, and only the `v` query
+string is in the cache key. A new `v` is therefore never answered from a cached
+older file, even before the invalidation finishes. Other query strings, such as
+`retUrl`, and cookies are ignored by S3 and stay out of the key.
 
 Deployment regression tests use mocked cloud responses and a local HTTP fixture:
 
