@@ -20,7 +20,13 @@ import tcdeploy as d
 
 PUBLIC_VARIABLES = frozenset({'DOMAIN', 'AUTH0DOMAIN', 'AUTH0_CLIENT_ID', 'LOGGERMODE',
     'DISCORD_URL_PATTERN', 'GTM', 'DICE_AUTH', 'CA_SUB_1', 'CA_SUB_2'})
-NO_CACHE = 'no-cache,no-store,max-age=0'
+# Browsers keep unhashed filenames briefly; the edge keeps them for a week because
+# every release invalidates each target's whole prefix after uploading it.
+EDGE_TTL = 's-maxage=604800'
+CACHE_CONTROL = {'.html': 'public, max-age=300, ' + EDGE_TTL,
+                 '.js': 'public, max-age=3600, ' + EDGE_TTL,
+                 '.css': 'public, max-age=3600, ' + EDGE_TTL}
+IMAGE_CACHE = 'public, max-age=86400, ' + EDGE_TTL
 OPERATIONS = {'sts': {'get-caller-identity'},
     's3api': {'get-object', 'head-object', 'put-object', 'get-bucket-versioning', 'list-objects-v2'},
     'cloudfront': {'get-distribution', 'create-invalidation', 'get-invalidation'}}
@@ -219,12 +225,16 @@ def verify_artifact(m, root, metadata, source):
     d.require(actual['files'] == file_digests(root), 'Artifact bytes differ from build')
 
 
+def cache_control(key):
+    return CACHE_CONTROL.get(Path(key).suffix.lower(), IMAGE_CACHE)
+
+
 def put(aws, target, key, path, release):
     content_type = {'.js': 'application/javascript', '.css': 'text/css', '.html': 'text/html',
                     '.svg': 'image/svg+xml'}.get(Path(key).suffix) or mimetypes.guess_type(key)[0]
     d.require(content_type is not None, 'Unknown content type')
     aws.call('s3api', 'put-object', extra=('--body', str(path)), Bucket=target['bucket'], Key=key,
-        ContentType=content_type, CacheControl=NO_CACHE,
+        ContentType=content_type, CacheControl=cache_control(key),
         ChecksumSHA256=base64.b64encode(hashlib.sha256(Path(path).read_bytes()).digest()).decode(),
         Metadata={'release': release})
 
