@@ -172,6 +172,18 @@ class ReleaseTests(unittest.TestCase):
                 site.deploy(self.m, root, self.root / 'artifact.json', self.root / 'receipt.json')
         self.assertEqual(aws.puts, [])
 
+    def test_every_asset_is_edge_cacheable_and_entry_pages_stay_short_in_browsers(self):
+        root = self.artifact()
+        for name in site.file_digests(root):
+            value = site.cache_control(name)
+            self.assertTrue(value.startswith('public, max-age='), name)
+            self.assertIn('s-maxage=604800', value)
+            self.assertNotIn('no-store', value)
+        self.assertEqual(site.cache_control('index.html'), 'public, max-age=300, s-maxage=604800')
+        self.assertEqual(site.cache_control('setupAuth0WithRedirect.js'), 'public, max-age=3600, s-maxage=604800')
+        self.assertEqual(site.cache_control('css/custom.css'), 'public, max-age=3600, s-maxage=604800')
+        self.assertEqual(site.cache_control('images/logo.PNG'), 'public, max-age=86400, s-maxage=604800')
+
 
 class FakeAWS:
     def __init__(self, manifest, root, mode=''):
@@ -208,7 +220,7 @@ class FakeAWS:
 
     def assert_no_credentials(self, kw):
         assert 'ContentEncoding' not in kw
-        assert kw['CacheControl'] == site.NO_CACHE
+        assert kw['CacheControl'] == site.cache_control(kw['Key'])
         assert kw['Metadata']['release'] == 'a' * 40 + '-1'
 
 

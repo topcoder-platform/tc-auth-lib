@@ -80,14 +80,14 @@ class StreamingS3Tests(unittest.TestCase):
         self.aws.call('s3api', 'put-object',
             extra=('--endpoint-url', self.endpoint, '--body', str(output)),
             Bucket='fixture-bucket', Key='gigs/index.html', ContentType='text/html',
-            CacheControl=site.NO_CACHE, ChecksumSHA256=checksum,
+            CacheControl=site.cache_control('gigs/index.html'), ChecksumSHA256=checksum,
             Metadata={'source-revision': 'fixture-revision'})
         self.assertEqual(len(self.requests), 1)
         method, path, headers, actual = self.requests[0]
         headers = {k.lower(): v for k, v in headers.items()}
         self.assertEqual((method, path, actual), ('PUT', '/fixture-bucket/gigs/index.html', body))
         self.assertEqual(headers['x-amz-meta-source-revision'], 'fixture-revision')
-        self.assertEqual(headers['cache-control'], site.NO_CACHE)
+        self.assertEqual(headers['cache-control'], 'public, max-age=300, s-maxage=604800')
         self.assertEqual(headers['content-type'], 'text/html')
         self.assertEqual(headers['x-amz-checksum-sha256'], checksum)
 

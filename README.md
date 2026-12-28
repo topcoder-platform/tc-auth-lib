@@ -82,6 +82,14 @@ can also be copied back by an authorized operator; never delete versions.
 [CircleCI serial groups](https://circleci.com/docs/reference/configuration-reference/#serial-group)
 serialize deployments separately for each environment.
 
+Every page on www, platform-ui and profiles loads the Accounts iframe, so its assets
+are cacheable. Uploads set `Cache-Control` by file type: HTML `max-age=300`, JS and
+CSS `max-age=3600`, images `max-age=86400`, all with `s-maxage=604800`. The edge
+TTL is only safe because each release invalidates the whole target prefix after
+uploading it. Keep that invalidation if the upload order or paths change. The
+distributions use the managed `CachingOptimized` cache policy, with compression
+on. S3 ignores query strings and cookies, so neither is part of the cache key.
+
 Deployment regression tests use mocked cloud responses and a local HTTP fixture:
 
 ```sh
